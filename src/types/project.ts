@@ -28,12 +28,26 @@ export interface ProjectCategory {
   createdAt: string;
 }
 
+export interface FlProjectBackup {
+  id: string;
+  fileName: string;
+  filePath: string;
+  originalProjectName: string;
+  backupType: 'overwritten' | 'autosave';
+  backupLabel: string;
+  modifiedAt: string;
+  fileSize: number;
+  folderId: string;
+}
+
 export interface FlProject {
   id: string;
   fileName: string;
   displayName: string;
   filePath: string;
   folderId: string;
+  fileSize?: number;
+  contentFingerprint?: string;
   categoryId: string | null;
   tags: string[];
   bpm: number;
@@ -50,6 +64,7 @@ export interface FlProject {
   previewFilePath: string | null;
   waveformPeaks: number[];
   notes: string;
+  backups?: FlProjectBackup[];
 }
 
 export interface WatchedFolder {
@@ -59,6 +74,13 @@ export interface WatchedFolder {
   watchEnabled: boolean;
   lastScannedAt: string | null;
   projectCount: number;
+}
+
+export interface ScanProgressState {
+  isScanning: boolean;
+  currentFolderLabel: string;
+  inspectedFilesCount: number;
+  discoveredProjectsCount: number;
 }
 
 export interface AppSettings {
@@ -74,6 +96,7 @@ export interface StudioVaultDatabase {
   schemaVersion: number;
   updatedAt: string;
   projects: FlProject[];
+  unassociatedBackups?: FlProjectBackup[];
   categories: ProjectCategory[];
   watchedFolders: WatchedFolder[];
   settings: AppSettings;

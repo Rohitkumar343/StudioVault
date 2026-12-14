@@ -8,17 +8,19 @@ import {
   ExternalLink,
   FileArchive,
   Folder,
+  History,
   Layers,
   Music,
   Pencil,
   Play,
   Plus,
+  RotateCcw,
   Star,
   X,
 } from 'lucide-react';
 import { ProjectArtwork } from '../data/artworks';
-import type { FlProject, ProjectCategory } from '../types/project';
-import { formatDurationCompact, MUSICAL_KEYS } from '../utils/formatters';
+import type { FlProject, FlProjectBackup, ProjectCategory } from '../types/project';
+import { formatDurationCompact, formatShortDate, MUSICAL_KEYS } from '../utils/formatters';
 
 interface ProjectInspectorProps {
   project: FlProject | null;
@@ -29,6 +31,8 @@ interface ProjectInspectorProps {
   onRevealInExplorer: (project: FlProject) => void;
   onGeneratePreview: (project: FlProject) => void;
   onArchiveAsZip: (project: FlProject) => void;
+  onOpenBackupInFlStudio: (backup: FlProjectBackup) => void;
+  onRestoreBackupVersion: (project: FlProject, backup: FlProjectBackup) => void;
 }
 
 export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
@@ -40,6 +44,8 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
   onRevealInExplorer,
   onGeneratePreview,
   onArchiveAsZip,
+  onOpenBackupInFlStudio,
+  onRestoreBackupVersion,
 }) => {
   const [copiedPath, setCopiedPath] = useState(false);
   const [isAddingTag, setIsAddingTag] = useState(false);
@@ -406,6 +412,61 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
             </div>
           )}
         </div>
+
+        {/* Associated FL Studio Backups */}
+        {project.backups && project.backups.length > 0 && (
+          <div className="pt-1">
+            <div className="flex items-center justify-between mb-2">
+              <h3 className="text-[13px] font-semibold text-[#E5E7EB] flex items-center gap-1.5">
+                <History className="w-3.5 h-3.5 text-[#A78BFA]" />
+                <span>Backups</span>
+              </h3>
+              <span className="text-[11px] text-[#6B7280] tabular-nums">
+                {project.backups.length}
+              </span>
+            </div>
+
+            <div className="space-y-1.5">
+              {project.backups.map((backup) => (
+                <div
+                  key={backup.id}
+                  title={backup.filePath}
+                  className="rounded-xl bg-[#161822] border border-[#232635] px-3 py-2 flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="text-[12px] font-medium text-[#E5E7EB] truncate">
+                      {backup.backupLabel}
+                    </div>
+                    <div className="text-[11px] text-[#6B7280] tabular-nums truncate">
+                      {formatShortDate(backup.modifiedAt)} · {backup.fileName}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => onOpenBackupInFlStudio(backup)}
+                      title="Open backup in FL Studio"
+                      aria-label={`Open ${backup.fileName} in FL Studio`}
+                      className="p-1.5 rounded-lg text-[#9CA3AF] hover:text-white hover:bg-[#222636] transition-colors"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onRestoreBackupVersion(project, backup)}
+                      title="Restore this backup version"
+                      aria-label={`Restore ${backup.fileName}`}
+                      className="p-1.5 rounded-lg text-[#A78BFA] hover:text-white hover:bg-[#251E3E] transition-colors"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     </aside>
   );

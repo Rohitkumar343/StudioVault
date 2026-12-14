@@ -1,17 +1,25 @@
 import type {
   AudioRenderResult,
   BridgeOperationResult,
+  CachedFileStat,
+  FolderScanOptions,
   FolderScanResult,
   IElectronBridge,
+  ScanBatchEvent,
+  ScanCompleteEvent,
+  ScanProgressEvent,
+  WatcherChangedEvent,
   ZipArchiveResult,
 } from '../types/electron';
 import type { StudioVaultDatabase, WatchedFolder } from '../types/project';
+import { DEFAULT_FLP_SCAN_OPTIONS } from './folderScanner';
+
+const NOOP_UNSUBSCRIBE = () => {};
 
 /**
  * Clean Electron adapter layer.
- * In an Electron renderer with preload `window.studioVault`, calls delegate directly to IPC.
- * In the browser UI preview (Phase 1), calls return honest capability responses without faking
- * filesystem scans, ZIP creation, or audio preview generation.
+ * In an Electron renderer with preload `window.studioVault`, calls delegate directly to IPC + worker threads.
+ * In standalone browser mode, operations either run locally via File System Access API or return honest capability notices.
  */
 class ElectronBridgeAdapter implements IElectronBridge {
   get isElectronRuntime(): boolean {
@@ -33,7 +41,8 @@ class ElectronBridgeAdapter implements IElectronBridge {
       supported: false,
       ok: true,
       channel: 'studiovault:db:save',
-      message: 'Saved metadata to browser local storage (Electron JSON file storage inactive in web preview).',
+      message:
+        'Saved metadata to browser local storage (Electron JSON file storage inactive in web preview).',
     };
   }
 
@@ -45,43 +54,87 @@ class ElectronBridgeAdapter implements IElectronBridge {
       supported: false,
       ok: false,
       channel: 'studiovault:dialog:select-folder',
-      message:
-        'Native Windows folder picker requires the Electron desktop shell. You can still register a Windows folder path manually in metadata.',
+      message: 'Native Windows folder picker requires the Electron desktop shell.',
       data: null,
     };
   }
 
   async scanWatchedFolders(
-    folderPaths: string[]
+    folders: WatchedFolder[],
+    cachedStats: Record<string, CachedFileStat> = {},
+    options: FolderScanOptions = DEFAULT_FLP_SCAN_OPTIONS
   ): Promise<BridgeOperationResult<FolderScanResult>> {
     if (window.studioVault) {
-      return window.studioVault.scanWatchedFolders(folderPaths);
+      return window.studioVault.scanWatchedFolders(folders, cachedStats, options);
     }
     return {
       supported: false,
       ok: false,
       channel: 'studiovault:fs:scan-folders',
-      payload: { folderPaths },
+      payload: { folders, options },
       message:
-        'Filesystem scanning for .flp headers requires the Electron Node.js main process. Ready for Phase 2 IPC wiring.',
+        'Background worker filesystem scanning requires the Electron desktop shell or an active browser directory handle.',
     };
   }
 
   async setFilesystemWatcher(
     enabled: boolean,
-    folderPaths: string[]
+    folderPaths: string[],
+    options: FolderScanOptions = DEFAULT_FLP_SCAN_OPTIONS
   ): Promise<BridgeOperationResult> {
     if (window.studioVault) {
-      return window.studioVault.setFilesystemWatcher(enabled, folderPaths);
+      return window.studioVault.setFilesystemWatcher(enabled, folderPaths, options);
     }
     return {
       supported: false,
       ok: false,
       channel: 'studiovault:fs:watch',
-      payload: { enabled, folderPaths },
-      message:
-        'Live filesystem monitoring (chokidar / fs.watch) is prepared for the Electron main process.',
+      payload: { enabled, folderPaths, options },
+      message: 'Live .flp directory monitoring is active in the Electron desktop app.',
     };
+  }
+
+  async readProjectHeaderMetadata(
+    filePath: string
+  ): Promise<BridgeOperationResult<{ bpm: number }>> {
+    if (window.studioVault?.readProjectHeaderMetadata) {
+      return window.studioVault.readProjectHeaderMetadata(filePath);
+    }
+    return {
+      supported: false,
+      ok: false,
+      channel: 'studiovault:fl:read-metadata',
+      message: 'Lazy FLP header reading is available in Electron or via active File handle.',
+      data: { bpm: 0 },
+    };
+  }
+
+  onScanProgress(callback: (event: ScanProgressEvent) => void): () => void {
+    if (window.studioVault?.onScanProgress) {
+      return window.studioVault.onScanProgress(callback);
+    }
+    return NOOP_UNSUBSCRIBE;
+  }
+
+  onScanBatch(callback: (event: ScanBatchEvent) => void): () => void {
+    if (window.studioVault?.onScanBatch) {
+      return window.studioVault.onScanBatch(callback);
+    }
+    return NOOP_UNSUBSCRIBE;
+  }
+
+  onScanComplete(callback: (event: ScanCompleteEvent) => void): () => void {
+    if (window.studioVault?.onScanComplete) {
+      return window.studioVault.onScanComplete(callback);
+    }
+    return NOOP_UNSUBSCRIBE;
+  }
+
+  onWatcherChanged(callback: (event: WatcherChangedEvent) => void): () => void {
+    if (window.studioVault?.onWatcherChanged) {
+      return window.studioVault.onWatcherChanged(callback);
+    }
+    return NOOP_UNSUBSCRIBE;
   }
 
   async openInFLStudio(
@@ -115,6 +168,26 @@ class ElectronBridgeAdapter implements IElectronBridge {
     };
   }
 
+  async restoreBackupVersion(
+    backupFilePath: string,
+    targetProjectFilePath: string
+  ): Promise<BridgeOperationResult> {
+    if (window.studioVault) {
+      return window.studioVault.restoreBackupVersion(
+        backupFilePath,
+        targetProjectFilePath
+      );
+    }
+    return {
+      supported: false,
+      ok: false,
+      channel: 'studiovault:fl:restore-backup',
+      payload: { backupFilePath, targetProjectFilePath },
+      message:
+        'Restoring an older FL Studio backup copy onto the main project path requires the Electron desktop shell. Original backup files remain untouched.',
+    };
+  }
+
   async renderAudioPreview(
     projectId: string,
     projectFilePath: string,
@@ -129,7 +202,7 @@ class ElectronBridgeAdapter implements IElectronBridge {
       channel: 'studiovault:fl:render-preview',
       payload: { projectId, projectFilePath, outputDirectory },
       message:
-        'Automated FL Studio CLI audio rendering is not simulated in web preview. Hooked to Electron IPC for Phase 2.',
+        'Automated FL Studio CLI audio rendering requires the Electron desktop shell.',
     };
   }
 

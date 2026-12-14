@@ -14,10 +14,17 @@ import { INITIAL_DATABASE } from './data/initialDatabase';
 import { audioEngine } from './services/audioEngine';
 import { electronBridge } from './services/electronBridge';
 import {
-  buildProjectsFromFileList,
-  collectFilesFromDirectoryHandle,
+  buildCachedStatsMap,
+  DEFAULT_FLP_SCAN_OPTIONS,
+  extractFlpBpmLazy,
+  finalizeScannedScope,
+  isPathInsideFolder,
+  mergeScanBatch,
+  migrateBackupProjectsFromDatabase,
+  normalizeFilePath,
+  normalizePathKey,
+  scanDirectoryHandleProgressive,
   type DirectoryHandleLike,
-  type ScannedFolderBundle,
 } from './services/folderScanner';
 import {
   clearStudioVaultDatabase,
@@ -29,12 +36,15 @@ import type {
   AudioPlaybackState,
   CategoryColorToken,
   FlProject,
+  FlProjectBackup,
   LibraryFilterSelection,
   PrimaryRailSection,
   ProjectCategory,
+  ScanProgressState,
   SortField,
   StudioVaultDatabase,
   ViewMode,
+  WatchedFolder,
 } from './types/project';
 
 interface ContextMenuState {
@@ -63,6 +73,12 @@ export default function App() {
 
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [bridgeNotice, setBridgeNotice] = useState<BridgeNotice | null>(null);
+  const [scanProgress, setScanProgress] = useState<ScanProgressState>({
+    isScanning: false,
+    currentFolderLabel: '',
+    inspectedFilesCount: 0,
+    discoveredProjectsCount: 0,
+  });
 
   const [playback, setPlayback] = useState<AudioPlaybackState>({
     activeProjectId: null,
@@ -76,8 +92,20 @@ export default function App() {
   });
 
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const folderInputRef = useRef<HTMLInputElement>(null);
   const directoryHandlesRef = useRef<Map<string, DirectoryHandleLike>>(new Map());
+  const fileHandlesByPathRef = useRef<Map<string, File>>(new Map());
+  const activeScanFolderKeysRef = useRef<Set<string>>(new Set());
+  const lazyBpmCheckedRef = useRef<Set<string>>(new Set());
+  const autoLaunchScanTriggeredRef = useRef(false);
+  const activeElectronScanRef = useRef<{
+    scannedFolders: WatchedFolder[];
+    preScanPathKeys: Set<string>;
+    focusFolderId?: string;
+    silent?: boolean;
+    skippedCount: number;
+  } | null>(null);
+  const latestDatabaseRef = useRef(database);
+  latestDatabaseRef.current = database;
   const noticeTimerRef = useRef<number | null>(null);
 
   const showNotice = useCallback((notice: Omit<BridgeNotice, 'id'>) => {
@@ -101,10 +129,10 @@ export default function App() {
           ? { ...p, hasAudioPreview: false, previewFilePath: null }
           : p
       );
-      const cleanDb: StudioVaultDatabase = {
+      const cleanDb = migrateBackupProjectsFromDatabase({
         ...loaded,
         projects: sanitizedProjects,
-      };
+      });
       setDatabase(cleanDb);
       setViewMode(cleanDb.settings.defaultViewMode ?? 'grid');
 
@@ -175,8 +203,10 @@ export default function App() {
       if (p.categoryId && byCategory[p.categoryId] !== undefined) {
         byCategory[p.categoryId] += 1;
       }
-      if (p.folderId && byFolder[p.folderId] !== undefined) {
-        byFolder[p.folderId] += 1;
+      for (const f of database.watchedFolders) {
+        if (p.folderId === f.id || isPathInsideFolder(p.filePath, f.path)) {
+          byFolder[f.id] += 1;
+        }
       }
     }
     return {
@@ -191,6 +221,10 @@ export default function App() {
 
   const filteredProjects = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    const activeFolder =
+      filterSelection.type === 'folder'
+        ? folderMap.get(filterSelection.folderId)
+        : undefined;
 
     const list = database.projects.filter((project) => {
       if (filterSelection.type === 'archived') {
@@ -199,11 +233,14 @@ export default function App() {
         if (project.isArchived) return false;
         if (filterSelection.type === 'favorites' && !project.isFavorite) return false;
         if (filterSelection.type === 'recent' && !project.lastOpenedAt) return false;
-        if (
-          filterSelection.type === 'folder' &&
-          project.folderId !== filterSelection.folderId
-        ) {
-          return false;
+        if (filterSelection.type === 'folder') {
+          const matchesId = project.folderId === filterSelection.folderId;
+          const matchesPath = activeFolder
+            ? isPathInsideFolder(project.filePath, activeFolder.path)
+            : false;
+          if (!matchesId && !matchesPath) {
+            return false;
+          }
         }
         if (
           filterSelection.type === 'category' &&
@@ -395,93 +432,483 @@ export default function App() {
     );
   }, [playback.isRepeat, activeAudioProject, startPlaybackForProject, showNotice]);
 
-  // Apply scanned folder bundle into state & select folder in sidebar
-  const applyScannedFolder = useCallback(
-    (bundle: ScannedFolderBundle) => {
-      setDatabase((prev) => {
-        const existingFolder = prev.watchedFolders.find(
-          (f) =>
-            f.id === bundle.folder.id ||
-            f.path.toLowerCase() === bundle.folder.path.toLowerCase()
-        );
-        const targetFolderId = existingFolder?.id ?? bundle.folder.id;
+  const selectedProjectIdRef = useRef<string | null>(selectedProjectId);
+  selectedProjectIdRef.current = selectedProjectId;
 
-        const normalizedFolder = {
-          ...bundle.folder,
-          id: targetFolderId,
-        };
+  const startElectronScan = useCallback(
+    async (
+      foldersToScan: WatchedFolder[],
+      options?: { focusFolderId?: string; silent?: boolean }
+    ) => {
+      if (foldersToScan.length === 0) return;
 
-        const normalizedProjects = bundle.projects.map((p) => ({
-          ...p,
-          folderId: targetFolderId,
-        }));
+      const unlockedFolders = foldersToScan.filter((f) => {
+        const key = normalizePathKey(f.path);
+        if (!key || activeScanFolderKeysRef.current.has(key)) return false;
+        activeScanFolderKeysRef.current.add(key);
+        return true;
+      });
+      if (unlockedFolders.length === 0) return;
 
-        // Preserve user metadata (category, tags, notes, favorite, bpm if edited) on re-scan
-        const existingByPath = new Map(
-          prev.projects.map((p) => [p.filePath.toLowerCase(), p])
-        );
-        const mergedFolderProjects = normalizedProjects.map((incoming) => {
-          const match = existingByPath.get(incoming.filePath.toLowerCase());
-          if (!match) return incoming;
-          return {
-            ...match,
-            modifiedAt: incoming.modifiedAt,
-            bpm: match.bpm > 0 ? match.bpm : incoming.bpm,
-            hasAudioPreview: incoming.hasAudioPreview || match.hasAudioPreview,
-            previewFilePath: incoming.previewFilePath ?? match.previewFilePath,
-          };
+      const preScanDb = latestDatabaseRef.current;
+      const preScanPathKeys = new Set(
+        preScanDb.projects.map((p) => normalizePathKey(p.filePath))
+      );
+      const cachedStats = buildCachedStatsMap(preScanDb);
+
+      activeElectronScanRef.current = {
+        scannedFolders: unlockedFolders,
+        preScanPathKeys,
+        focusFolderId: options?.focusFolderId,
+        silent: options?.silent,
+        skippedCount: 0,
+      };
+
+      if (!options?.silent) {
+        setScanProgress({
+          isScanning: true,
+          currentFolderLabel:
+            unlockedFolders.length === 1
+              ? unlockedFolders[0].label
+              : `${unlockedFolders.length} watched folders`,
+          inspectedFilesCount: 0,
+          discoveredProjectsCount: 0,
         });
+      }
 
-        const otherProjects = prev.projects.filter(
-          (p) => p.folderId !== targetFolderId
-        );
+      const result = await electronBridge.scanWatchedFolders(
+        unlockedFolders,
+        cachedStats,
+        DEFAULT_FLP_SCAN_OPTIONS
+      );
 
-        const nextFolders = existingFolder
-          ? prev.watchedFolders.map((f) =>
-              f.id === targetFolderId ? normalizedFolder : f
-            )
-          : [...prev.watchedFolders, normalizedFolder];
+      if (!result.ok) {
+        for (const f of unlockedFolders) {
+          activeScanFolderKeysRef.current.delete(normalizePathKey(f.path));
+        }
+        activeElectronScanRef.current = null;
+        setScanProgress({
+          isScanning: false,
+          currentFolderLabel: '',
+          inspectedFilesCount: 0,
+          discoveredProjectsCount: 0,
+        });
+        if (!options?.silent) {
+          showNotice({
+            title: 'Folder Scan',
+            message: result.message,
+            channel: result.channel,
+          });
+        }
+      }
+    },
+    [showNotice]
+  );
 
-        return {
+  // Subscribe to progressive worker-thread scan batches & debounced watcher events in Electron
+  useEffect(() => {
+    if (!electronBridge.isElectronRuntime) return;
+
+    const unsubProgress = electronBridge.onScanProgress((event) => {
+      if (activeElectronScanRef.current?.silent) return;
+      setScanProgress((prev) => ({
+        ...prev,
+        isScanning: true,
+        currentFolderLabel: event.currentFolderLabel || prev.currentFolderLabel,
+        inspectedFilesCount: event.inspectedFilesCount,
+        discoveredProjectsCount: event.discoveredProjectsCount,
+      }));
+    });
+
+    const unsubBatch = electronBridge.onScanBatch((event) => {
+      const scanCtx = activeElectronScanRef.current;
+      if (scanCtx) {
+        scanCtx.skippedCount = event.skippedCount;
+      }
+
+      const nextDb = mergeScanBatch(
+        latestDatabaseRef.current,
+        event.projects,
+        event.backups
+      );
+      latestDatabaseRef.current = nextDb;
+      setDatabase(nextDb);
+
+      if (!selectedProjectIdRef.current && nextDb.projects.length > 0) {
+        const first =
+          nextDb.projects.find((p) => !p.isArchived) ?? nextDb.projects[0];
+        if (first) {
+          setSelectedProjectId(first.id);
+          setInspectorOpen(true);
+        }
+      }
+
+      if (!scanCtx?.silent) {
+        setScanProgress((prev) => ({
           ...prev,
-          watchedFolders: nextFolders,
-          projects: [...otherProjects, ...mergedFolderProjects],
-        };
+          isScanning: true,
+          currentFolderLabel: event.currentFolderLabel || prev.currentFolderLabel,
+          inspectedFilesCount: event.inspectedFilesCount,
+          discoveredProjectsCount: event.discoveredProjectsCount,
+        }));
+      }
+    });
+
+    const unsubComplete = electronBridge.onScanComplete((event) => {
+      const scanCtx = activeElectronScanRef.current;
+      activeElectronScanRef.current = null;
+
+      if (scanCtx) {
+        for (const f of scanCtx.scannedFolders) {
+          activeScanFolderKeysRef.current.delete(normalizePathKey(f.path));
+        }
+
+        const seenPathKeys = new Set(event.seenPaths.map(normalizePathKey));
+        const summary = finalizeScannedScope(
+          latestDatabaseRef.current,
+          scanCtx.scannedFolders,
+          seenPathKeys,
+          scanCtx.preScanPathKeys,
+          event.completedAt
+        );
+        latestDatabaseRef.current = summary.nextDatabase;
+        setDatabase(summary.nextDatabase);
+
+        if (scanCtx.focusFolderId) {
+          const focusFolder = scanCtx.scannedFolders.find(
+            (f) => f.id === scanCtx.focusFolderId
+          );
+          const matchedId =
+            summary.nextDatabase.watchedFolders.find(
+              (f) =>
+                f.id === scanCtx.focusFolderId ||
+                (focusFolder &&
+                  normalizePathKey(f.path) === normalizePathKey(focusFolder.path))
+            )?.id ?? scanCtx.focusFolderId;
+          setFilterSelection({ type: 'folder', folderId: matchedId });
+          setRailSection('library');
+        }
+
+        if (!scanCtx.silent) {
+          if (summary.totalScopedProjectsCount === 0) {
+            showNotice({
+              title: 'No FL Studio Projects Found',
+              message:
+                event.skippedCount > 0
+                  ? `Inspected ${event.inspectedFilesCount} files and skipped ${event.skippedCount} non-project or backup/autosave files. Only valid .flp projects are indexed.`
+                  : 'No valid .flp files were found in the selected folder(s).',
+            });
+          } else {
+            const movedNote =
+              summary.movedOrRenamedCount > 0
+                ? ` (${summary.movedOrRenamedCount} moved/renamed updated)`
+                : '';
+            const backupNote =
+              summary.associatedBackupsCount > 0
+                ? ` · ${summary.associatedBackupsCount} backup ${
+                    summary.associatedBackupsCount === 1 ? 'copy' : 'copies'
+                  } linked`
+                : '';
+            showNotice({
+              title: 'Scan Complete',
+              message: `Discovered ${summary.totalScopedProjectsCount} valid FL Studio (.flp) ${
+                summary.totalScopedProjectsCount === 1 ? 'project' : 'projects'
+              }${movedNote}${backupNote}.`,
+            });
+          }
+        }
+      }
+
+      setScanProgress({
+        isScanning: false,
+        currentFolderLabel: '',
+        inspectedFilesCount: 0,
+        discoveredProjectsCount: 0,
+      });
+    });
+
+    const unsubWatcher = electronBridge.onWatcherChanged(({ folderPath }) => {
+      const targetKey = normalizePathKey(folderPath);
+      const matchedFolder = latestDatabaseRef.current.watchedFolders.find(
+        (f) => normalizePathKey(f.path) === targetKey
+      );
+      if (matchedFolder && matchedFolder.watchEnabled) {
+        void startElectronScan([matchedFolder], { silent: true });
+      }
+    });
+
+    return () => {
+      unsubProgress();
+      unsubBatch();
+      unsubComplete();
+      unsubWatcher();
+    };
+  }, [showNotice, startElectronScan]);
+
+  // Keep Electron filesystem watchers synchronized with watchedFolders & settings
+  useEffect(() => {
+    if (!isHydrated || !electronBridge.isElectronRuntime) return;
+    const enabledPaths = database.watchedFolders
+      .filter((f) => f.watchEnabled)
+      .map((f) => f.path);
+    void electronBridge.setFilesystemWatcher(
+      database.settings.watchFileSystemChanges && enabledPaths.length > 0,
+      enabledPaths,
+      DEFAULT_FLP_SCAN_OPTIONS
+    );
+  }, [isHydrated, database.settings.watchFileSystemChanges, database.watchedFolders]);
+
+  // Optional auto-scan on launch in Electron desktop runtime
+  useEffect(() => {
+    if (!isHydrated || autoLaunchScanTriggeredRef.current) return;
+    autoLaunchScanTriggeredRef.current = true;
+    if (
+      electronBridge.isElectronRuntime &&
+      database.settings.autoScanOnLaunch &&
+      database.watchedFolders.length > 0
+    ) {
+      void startElectronScan(database.watchedFolders, { silent: true });
+    }
+  }, [isHydrated, database.settings.autoScanOnLaunch, database.watchedFolders, startElectronScan]);
+
+  // Lazy BPM metadata reading: only read .flp header on demand when inspecting a project
+  useEffect(() => {
+    if (!selectedProject || selectedProject.bpm > 0) return;
+    if (lazyBpmCheckedRef.current.has(selectedProject.id)) return;
+    lazyBpmCheckedRef.current.add(selectedProject.id);
+
+    let cancelled = false;
+    const targetId = selectedProject.id;
+    const targetPath = selectedProject.filePath;
+
+    const loadLazyMetadata = async () => {
+      let bpm = 0;
+      if (electronBridge.isElectronRuntime) {
+        const res = await electronBridge.readProjectHeaderMetadata(targetPath);
+        bpm = res.data?.bpm ?? 0;
+      } else {
+        const file = fileHandlesByPathRef.current.get(normalizePathKey(targetPath));
+        if (file) {
+          bpm = await extractFlpBpmLazy(file);
+        }
+      }
+
+      if (!cancelled && bpm > 0) {
+        setDatabase((prev) => ({
+          ...prev,
+          projects: prev.projects.map((p) =>
+            p.id === targetId && p.bpm === 0 ? { ...p, bpm } : p
+          ),
+        }));
+      }
+    };
+
+    void loadLazyMetadata();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedProject]);
+
+  // Progressive non-blocking scan for standalone browser File System Access handles
+  const runBrowserHandleScans = useCallback(
+    async (
+      entries: Array<{ folder: WatchedFolder; dirHandle: DirectoryHandleLike }>,
+      focusFolderId?: string
+    ) => {
+      const unlocked = entries.filter((entry) => {
+        const key = normalizePathKey(entry.folder.path);
+        if (!key || activeScanFolderKeysRef.current.has(key)) return false;
+        activeScanFolderKeysRef.current.add(key);
+        return true;
+      });
+      if (unlocked.length === 0) return;
+
+      // Ensure watched folder entries exist immediately
+      const preScanDb = latestDatabaseRef.current;
+      const preScanPathKeys = new Set(
+        preScanDb.projects.map((p) => normalizePathKey(p.filePath))
+      );
+      const cachedStats = buildCachedStatsMap(preScanDb);
+
+      const updatedFolders = [...preScanDb.watchedFolders];
+      for (const { folder } of unlocked) {
+        const fKey = normalizePathKey(folder.path);
+        if (
+          !updatedFolders.some(
+            (f) => f.id === folder.id || normalizePathKey(f.path) === fKey
+          )
+        ) {
+          updatedFolders.push(folder);
+        }
+      }
+      if (updatedFolders.length !== preScanDb.watchedFolders.length) {
+        const withFolders = { ...preScanDb, watchedFolders: updatedFolders };
+        latestDatabaseRef.current = withFolders;
+        setDatabase(withFolders);
+      }
+
+      if (focusFolderId) {
+        setFilterSelection({ type: 'folder', folderId: focusFolderId });
+        setRailSection('library');
+      }
+
+      setScanProgress({
+        isScanning: true,
+        currentFolderLabel: unlocked[0].folder.label,
+        inspectedFilesCount: 0,
+        discoveredProjectsCount: 0,
       });
 
-      setFilterSelection({ type: 'folder', folderId: bundle.folder.id });
-      setRailSection('library');
+      const allSeenPaths = new Set<string>();
+      let totalInspected = 0;
+      let totalDiscovered = 0;
+      let totalSkipped = 0;
 
-      if (bundle.projects.length > 0) {
-        setSelectedProjectId(bundle.projects[0].id);
-        setInspectorOpen(true);
-        showNotice({
-          title: 'Folder Added',
-          message: `Added "${bundle.folder.label}" and indexed ${bundle.projects.length} FL Studio ${
-            bundle.projects.length === 1 ? 'project' : 'projects'
-          }.`,
-        });
-      } else {
-        showNotice({
-          title: 'Folder Added',
-          message: `Added "${bundle.folder.label}". No .flp files were found inside this folder.`,
+      try {
+        for (const { folder, dirHandle } of unlocked) {
+          setScanProgress((prev) => ({
+            ...prev,
+            currentFolderLabel: folder.label,
+          }));
+
+          const result = await scanDirectoryHandleProgressive(
+            dirHandle,
+            folder.id,
+            folder.path,
+            cachedStats,
+            {
+              onProgress: ({ inspectedFilesCount, discoveredProjectsCount }) => {
+                setScanProgress((prev) => ({
+                  ...prev,
+                  inspectedFilesCount: totalInspected + inspectedFilesCount,
+                  discoveredProjectsCount:
+                    totalDiscovered + discoveredProjectsCount,
+                }));
+              },
+              onBatch: (batch) => {
+                for (const [k, file] of batch.fileHandlesByPath.entries()) {
+                  fileHandlesByPathRef.current.set(k, file);
+                }
+
+                if (batch.projects.length > 0 || batch.backups.length > 0) {
+                  const nextDb = mergeScanBatch(
+                    latestDatabaseRef.current,
+                    batch.projects,
+                    batch.backups
+                  );
+                  latestDatabaseRef.current = nextDb;
+                  setDatabase(nextDb);
+
+                  if (!selectedProjectIdRef.current && nextDb.projects.length > 0) {
+                    const first =
+                      nextDb.projects.find((p) => !p.isArchived) ??
+                      nextDb.projects[0];
+                    if (first) {
+                      setSelectedProjectId(first.id);
+                      setInspectorOpen(true);
+                    }
+                  }
+                }
+
+                setScanProgress((prev) => ({
+                  ...prev,
+                  inspectedFilesCount: totalInspected + batch.inspectedFilesCount,
+                  discoveredProjectsCount:
+                    totalDiscovered + batch.discoveredProjectsCount,
+                }));
+              },
+            }
+          );
+
+          totalInspected += result.inspectedFilesCount;
+          totalDiscovered += result.discoveredProjectsCount;
+          totalSkipped += result.skippedFilesCount;
+          for (const key of result.seenPathKeys) {
+            allSeenPaths.add(key);
+          }
+        }
+
+        const summary = finalizeScannedScope(
+          latestDatabaseRef.current,
+          unlocked.map((u) => u.folder),
+          allSeenPaths,
+          preScanPathKeys,
+          new Date().toISOString()
+        );
+        latestDatabaseRef.current = summary.nextDatabase;
+        setDatabase(summary.nextDatabase);
+
+        if (summary.totalScopedProjectsCount === 0) {
+          showNotice({
+            title: 'No FL Studio Projects Found',
+            message:
+              totalSkipped > 0
+                ? `Inspected ${totalInspected} files and skipped ${totalSkipped} non-project or backup/autosave files. Only valid .flp projects are indexed.`
+                : 'No valid .flp files were found in the selected folder.',
+          });
+        } else {
+          const movedNote =
+            summary.movedOrRenamedCount > 0
+              ? ` (${summary.movedOrRenamedCount} moved/renamed updated)`
+              : '';
+          const backupNote =
+            summary.associatedBackupsCount > 0
+              ? ` · ${summary.associatedBackupsCount} backup ${
+                  summary.associatedBackupsCount === 1 ? 'copy' : 'copies'
+                } linked`
+              : '';
+          showNotice({
+            title: 'Scan Complete',
+            message: `Discovered ${summary.totalScopedProjectsCount} valid FL Studio (.flp) ${
+              summary.totalScopedProjectsCount === 1 ? 'project' : 'projects'
+            }${movedNote}${backupNote}.`,
+          });
+        }
+      } finally {
+        for (const { folder } of unlocked) {
+          activeScanFolderKeysRef.current.delete(normalizePathKey(folder.path));
+        }
+        setScanProgress({
+          isScanning: false,
+          currentFolderLabel: '',
+          inspectedFilesCount: 0,
+          discoveredProjectsCount: 0,
         });
       }
     },
     [showNotice]
   );
 
-  // Open OS Folder Selection Dialog Box directly
+  // Open local OS Folder Selection Dialog (no browser file upload prompts)
   const handleAddFolderDialog = useCallback(async () => {
     if (electronBridge.isElectronRuntime) {
       const result = await electronBridge.selectFolderDialog();
       if (result.ok && result.data) {
         const picked = result.data;
-        setDatabase((prev) => ({
-          ...prev,
-          watchedFolders: [...prev.watchedFolders, picked],
-        }));
-        setFilterSelection({ type: 'folder', folderId: picked.id });
+        const prevDb = latestDatabaseRef.current;
+        const existing = prevDb.watchedFolders.find(
+          (f) => normalizePathKey(f.path) === normalizePathKey(picked.path)
+        );
+        const targetFolder: WatchedFolder = existing ?? {
+          ...picked,
+          path: normalizeFilePath(picked.path),
+        };
+
+        if (!existing) {
+          const nextDb = {
+            ...prevDb,
+            watchedFolders: [...prevDb.watchedFolders, targetFolder],
+          };
+          latestDatabaseRef.current = nextDb;
+          setDatabase(nextDb);
+        }
+
+        setFilterSelection({ type: 'folder', folderId: targetFolder.id });
+        setRailSection('library');
+
+        void startElectronScan([targetFolder], {
+          focusFolderId: targetFolder.id,
+        });
       }
       return;
     }
@@ -490,120 +917,117 @@ export default function App() {
       showDirectoryPicker?: (opts?: { mode?: 'read' | 'readwrite' }) => Promise<DirectoryHandleLike>;
     };
 
-    // Use native File System Access API directly when top-level window (e.g. localhost)
+    // Standalone desktop browser local directory picker (zero upload prompt)
     if (window.self === window.top && typeof win.showDirectoryPicker === 'function') {
       try {
         const dirHandle = await win.showDirectoryPicker({ mode: 'read' });
-        const folderId = `fld-${Date.now()}`;
-        directoryHandlesRef.current.set(folderId, dirHandle);
-        const files = await collectFilesFromDirectoryHandle(dirHandle);
-        const bundle = await buildProjectsFromFileList(files, folderId, dirHandle.name);
-        if (bundle) {
-          applyScannedFolder(bundle);
-        } else {
-          // Empty folder selected via showDirectoryPicker
-          const emptyFolder = {
-            id: folderId,
-            label: dirHandle.name,
-            path: dirHandle.name,
-            watchEnabled: true,
-            lastScannedAt: new Date().toISOString(),
-            projectCount: 0,
-          };
-          setDatabase((prev) => ({
-            ...prev,
-            watchedFolders: [...prev.watchedFolders, emptyFolder],
-          }));
-          setFilterSelection({ type: 'folder', folderId });
-          showNotice({
-            title: 'Folder Added',
-            message: `Added "${dirHandle.name}". This folder is currently empty.`,
-          });
-        }
+        const existing = latestDatabaseRef.current.watchedFolders.find(
+          (f) => normalizePathKey(f.path) === normalizePathKey(dirHandle.name)
+        );
+        const folder: WatchedFolder = existing ?? {
+          id: `fld-${Date.now()}`,
+          label: dirHandle.name,
+          path: normalizeFilePath(dirHandle.name),
+          watchEnabled: true,
+          lastScannedAt: null,
+          projectCount: 0,
+        };
+        directoryHandlesRef.current.set(folder.id, dirHandle);
+        await runBrowserHandleScans([{ folder, dirHandle }], folder.id);
         return;
       } catch (err) {
         if ((err as Error)?.name === 'AbortError') {
           return;
         }
-        // Fallback to directory file input if blocked
       }
     }
 
-    // Standard OS directory chooser input (works reliably inside iframes and all desktop browsers)
-    if (folderInputRef.current) {
-      folderInputRef.current.value = '';
-      folderInputRef.current.click();
-    }
-  }, [applyScannedFolder, showNotice]);
-
-  const handleFolderInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const fileList = e.target.files;
-    if (!fileList || fileList.length === 0) return;
-
-    const files = Array.from(fileList);
-    const firstRel = files[0].webkitRelativePath || '';
-    const folderLabel = firstRel.includes('/') ? firstRel.split('/')[0] : 'Selected Folder';
-
-    const existing = database.watchedFolders.find(
-      (f) => f.label.toLowerCase() === folderLabel.toLowerCase()
-    );
-    const bundle = await buildProjectsFromFileList(
-      files,
-      existing?.id,
-      folderLabel
-    );
-    if (bundle) {
-      applyScannedFolder(bundle);
-    }
-  };
+    showNotice({
+      title: 'Local Desktop Filesystem Required',
+      message:
+        'StudioVault scans your local drives directly without uploading files. Launch the Electron desktop app or open localhost:5174 in a standalone browser window to select local FL Studio folders.',
+    });
+  }, [runBrowserHandleScans, showNotice, startElectronScan]);
 
   // Scan button handler
   const handleScanFolders = async () => {
+    if (scanProgress.isScanning) return;
+
     if (electronBridge.isElectronRuntime) {
-      const folderPaths = database.watchedFolders.map((f) => f.path);
-      const result = await electronBridge.scanWatchedFolders(folderPaths);
-      showNotice({
-        title: 'Folder Scan',
-        message: result.message,
-        channel: result.channel,
-      });
+      if (database.watchedFolders.length === 0) {
+        await handleAddFolderDialog();
+        return;
+      }
+      await startElectronScan(database.watchedFolders);
       return;
     }
 
     if (directoryHandlesRef.current.size > 0) {
-      let totalFound = 0;
+      const entries: Array<{ folder: WatchedFolder; dirHandle: DirectoryHandleLike }> = [];
       for (const [folderId, dirHandle] of directoryHandlesRef.current.entries()) {
-        const files = await collectFilesFromDirectoryHandle(dirHandle);
-        const bundle = await buildProjectsFromFileList(files, folderId, dirHandle.name);
-        if (bundle) {
-          totalFound += bundle.projects.length;
-          applyScannedFolder(bundle);
-        }
+        const folder = database.watchedFolders.find((f) => f.id === folderId) ?? {
+          id: folderId,
+          label: dirHandle.name,
+          path: normalizeFilePath(dirHandle.name),
+          watchEnabled: true,
+          lastScannedAt: null,
+          projectCount: 0,
+        };
+        entries.push({ folder, dirHandle });
       }
-      showNotice({
-        title: 'Scan Complete',
-        message: `Scanned connected folders and found ${totalFound} FL Studio ${
-          totalFound === 1 ? 'project' : 'projects'
-        }.`,
-      });
+      await runBrowserHandleScans(entries);
       return;
     }
 
-    // Prompt folder picker directly if no directory handle is currently active in browser
-    void handleAddFolderDialog();
+    await handleAddFolderDialog();
   };
 
   const handleRemoveFolder = (folderId: string) => {
     directoryHandlesRef.current.delete(folderId);
-    setDatabase((prev) => ({
+    const prev = latestDatabaseRef.current;
+    const removedFolder = prev.watchedFolders.find((f) => f.id === folderId);
+    if (removedFolder) {
+      activeScanFolderKeysRef.current.delete(normalizePathKey(removedFolder.path));
+    }
+    const remainingFolders = prev.watchedFolders.filter((f) => f.id !== folderId);
+    // Keep projects that are also covered by another remaining overlapping watched folder
+    const nextProjects: FlProject[] = [];
+    for (const p of prev.projects) {
+      if (p.folderId !== folderId) {
+        nextProjects.push(p);
+        continue;
+      }
+      const fallbackFolder = remainingFolders.find((rf) =>
+        isPathInsideFolder(p.filePath, rf.path)
+      );
+      if (fallbackFolder) {
+        nextProjects.push({ ...p, folderId: fallbackFolder.id });
+      } else {
+        fileHandlesByPathRef.current.delete(normalizePathKey(p.filePath));
+      }
+    }
+    const nextDb: StudioVaultDatabase = {
       ...prev,
-      watchedFolders: prev.watchedFolders.filter((f) => f.id !== folderId),
-      projects: prev.projects.filter((p) => p.folderId !== folderId),
-    }));
+      watchedFolders: remainingFolders.map((f) => ({
+        ...f,
+        projectCount: nextProjects.filter(
+          (p) =>
+            !p.isArchived &&
+            (p.folderId === f.id || isPathInsideFolder(p.filePath, f.path))
+        ).length,
+      })),
+      projects: nextProjects,
+    };
+    latestDatabaseRef.current = nextDb;
+    setDatabase(nextDb);
+
     if (filterSelection.type === 'folder' && filterSelection.folderId === folderId) {
       setFilterSelection({ type: 'all' });
     }
-    if (selectedProject && selectedProject.folderId === folderId) {
+    if (
+      selectedProject &&
+      !nextProjects.some((p) => p.id === selectedProject.id)
+    ) {
       setSelectedProjectId(null);
     }
   };
@@ -764,6 +1188,33 @@ export default function App() {
     });
   };
 
+  const handleOpenBackupInFlStudio = async (backup: FlProjectBackup) => {
+    const result = await electronBridge.openInFLStudio(
+      backup.filePath,
+      database.settings.flStudioExecutablePath
+    );
+    showNotice({
+      title: 'Open Backup in FL Studio',
+      message: result.message,
+      channel: result.channel,
+    });
+  };
+
+  const handleRestoreBackupVersion = async (
+    project: FlProject,
+    backup: FlProjectBackup
+  ) => {
+    const result = await electronBridge.restoreBackupVersion(
+      backup.filePath,
+      project.filePath
+    );
+    showNotice({
+      title: 'Restore Backup Version',
+      message: result.message,
+      channel: result.channel,
+    });
+  };
+
   const handleSaveSettings = (nextSettings: AppSettings) => {
     setDatabase((prev) => ({ ...prev, settings: nextSettings }));
     void electronBridge.setFilesystemWatcher(
@@ -775,6 +1226,9 @@ export default function App() {
   const handleClearMetadata = async () => {
     const fresh = await clearStudioVaultDatabase();
     directoryHandlesRef.current.clear();
+    fileHandlesByPathRef.current.clear();
+    activeScanFolderKeysRef.current.clear();
+    lazyBpmCheckedRef.current.clear();
     audioEngine.pause();
     audioEngine.loadSource(null);
     setDatabase(fresh);
@@ -797,16 +1251,6 @@ export default function App() {
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#0B0C10] text-[#F3F4F6] overflow-hidden">
-      {/* Hidden native OS directory picker input */}
-      <input
-        ref={folderInputRef}
-        type="file"
-        multiple
-        onChange={handleFolderInputChange}
-        className="hidden"
-        {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
-      />
-
       {/* Top Desktop Header Bar */}
       <header className="h-14 shrink-0 bg-[#101116] border-b border-[#1E202B] px-4 flex items-center justify-between select-none">
         <div className="flex items-center gap-3">
@@ -886,6 +1330,7 @@ export default function App() {
             onSortFieldChange={setSortField}
             onAddFolder={handleAddFolderDialog}
             onScanFolders={handleScanFolders}
+            scanProgress={scanProgress}
           />
 
           <div className="flex-1 overflow-y-auto px-6 py-5">
@@ -896,20 +1341,20 @@ export default function App() {
                 </div>
                 <h2 className="text-[16px] font-semibold text-[#F3F4F6]">
                   {searchQuery
-                    ? 'No matching projects'
+                    ? 'No matching FL Studio projects'
                     : filterSelection.type === 'folder'
-                    ? 'No .flp projects in this folder'
+                    ? 'No FL Studio (.flp) projects found in this folder'
                     : database.projects.length === 0
                     ? 'No FL Studio projects indexed yet'
                     : 'No projects in this view'}
                 </h2>
                 <p className="text-[13px] text-[#6B7280] mt-1.5 max-w-md leading-relaxed">
                   {searchQuery
-                    ? `No projects matched "${searchQuery}". Try adjusting or clearing your search query.`
+                    ? `No FL Studio projects matched "${searchQuery}". Try adjusting or clearing your search query.`
                     : filterSelection.type === 'folder'
-                    ? 'This folder does not contain any .flp project files yet.'
+                    ? 'StudioVault only indexes valid .flp project files and automatically skips Backup, Backups, Autosaves, and supporting assets.'
                     : database.projects.length === 0
-                    ? 'Click Add Folder to open the folder dialog and select a directory containing your FL Studio (.flp) projects.'
+                    ? 'Click Add Folder to select a directory containing your FL Studio (.flp) projects. Backup and autosave folders are skipped automatically.'
                     : 'There are currently no projects assigned to this filter.'}
                 </p>
 
@@ -922,7 +1367,7 @@ export default function App() {
                     Clear Search
                   </button>
                 ) : (
-                  database.projects.length === 0 && (
+                  (database.projects.length === 0 || filterSelection.type === 'folder') && (
                     <div className="mt-5 flex items-center gap-2.5">
                       <button
                         type="button"
@@ -1023,6 +1468,8 @@ export default function App() {
             onRevealInExplorer={handleRevealInExplorer}
             onGeneratePreview={handleGeneratePreview}
             onArchiveAsZip={handleArchiveAsZip}
+            onOpenBackupInFlStudio={handleOpenBackupInFlStudio}
+            onRestoreBackupVersion={handleRestoreBackupVersion}
           />
         )}
       </div>

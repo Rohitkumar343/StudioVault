@@ -1,6 +1,6 @@
 import React from 'react';
 import { FolderPlus, LayoutGrid, List, RefreshCw, Search, X } from 'lucide-react';
-import type { SortField, ViewMode } from '../types/project';
+import type { ScanProgressState, SortField, ViewMode } from '../types/project';
 
 interface LibraryToolbarProps {
   title: string;
@@ -14,6 +14,7 @@ interface LibraryToolbarProps {
   onSortFieldChange: (field: SortField) => void;
   onAddFolder: () => void;
   onScanFolders: () => void;
+  scanProgress: ScanProgressState;
 }
 
 export const LibraryToolbar: React.FC<LibraryToolbarProps> = ({
@@ -28,6 +29,7 @@ export const LibraryToolbar: React.FC<LibraryToolbarProps> = ({
   onSortFieldChange,
   onAddFolder,
   onScanFolders,
+  scanProgress,
 }) => {
   return (
     <div className="px-6 pt-5 pb-4 shrink-0 border-b border-[#1A1C26]">
@@ -97,7 +99,8 @@ export const LibraryToolbar: React.FC<LibraryToolbarProps> = ({
         <button
           type="button"
           onClick={onAddFolder}
-          className="h-9 px-3.5 rounded-lg bg-[#171923] hover:bg-[#1E212E] border border-[#262938] text-[13px] font-medium text-[#E5E7EB] inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+          disabled={scanProgress.isScanning}
+          className="h-9 px-3.5 rounded-lg bg-[#171923] hover:bg-[#1E212E] border border-[#262938] text-[13px] font-medium text-[#E5E7EB] inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
         >
           <FolderPlus className="w-4 h-4 text-[#9CA3AF]" />
           <span>Add Folder</span>
@@ -106,10 +109,15 @@ export const LibraryToolbar: React.FC<LibraryToolbarProps> = ({
         <button
           type="button"
           onClick={onScanFolders}
-          className="h-9 px-3.5 rounded-lg bg-[#171923] hover:bg-[#1E212E] border border-[#262938] text-[13px] font-medium text-[#E5E7EB] inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+          disabled={scanProgress.isScanning}
+          className="h-9 px-3.5 rounded-lg bg-[#171923] hover:bg-[#1E212E] border border-[#262938] text-[13px] font-medium text-[#E5E7EB] inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 disabled:opacity-70"
         >
-          <RefreshCw className="w-3.5 h-3.5 text-[#9CA3AF]" />
-          <span>Scan</span>
+          <RefreshCw
+            className={`w-3.5 h-3.5 text-[#9CA3AF] ${
+              scanProgress.isScanning ? 'animate-spin text-[#A78BFA]' : ''
+            }`}
+          />
+          <span>{scanProgress.isScanning ? 'Scanning...' : 'Scan'}</span>
         </button>
 
         {/* List / Card View Toggle */}
@@ -148,6 +156,22 @@ export const LibraryToolbar: React.FC<LibraryToolbarProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Live Scanning Progress Row */}
+      {scanProgress.isScanning && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="mt-3 px-3 py-2 rounded-lg bg-[#151720] border border-[#2A2D3D] flex items-center justify-between gap-3 text-[12px]"
+        >
+          <span className="text-[#D1D5DB] truncate">
+            Scanning <span className="font-medium text-[#F3F4F6]">{scanProgress.currentFolderLabel}</span> for .flp projects...
+          </span>
+          <span className="text-[#8C92A4] tabular-nums whitespace-nowrap shrink-0">
+            {scanProgress.inspectedFilesCount} files inspected · {scanProgress.discoveredProjectsCount} .flp found
+          </span>
+        </div>
+      )}
     </div>
   );
 };
