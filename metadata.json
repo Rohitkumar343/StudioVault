@@ -1,0 +1,6 @@
+{
+  "name": "StudioVault",
+  "description": "Modern Windows music project management application designed for FL Studio producers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
