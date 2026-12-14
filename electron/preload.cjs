@@ -42,11 +42,17 @@ contextBridge.exposeInMainWorld('studioVault', {
       targetProjectFilePath,
     }),
 
-  renderAudioPreview: (projectId, projectFilePath, outputDirectory) =>
+  renderAudioPreview: (
+    projectId,
+    projectFilePath,
+    outputDirectory,
+    flStudioExecutablePath
+  ) =>
     ipcRenderer.invoke('studiovault:fl:render-preview', {
       projectId,
       projectFilePath,
       outputDirectory,
+      flStudioExecutablePath,
     }),
 
   archiveProjectAsZip: (projectId, projectFilePath, outputDirectory) =>
@@ -60,4 +66,5 @@ contextBridge.exposeInMainWorld('studioVault', {
   onScanBatch: (cb) => subscribe('studiovault:scan:batch', cb),
   onScanComplete: (cb) => subscribe('studiovault:scan:complete', cb),
   onWatcherChanged: (cb) => subscribe('studiovault:watcher:changed', cb),
+  onPreviewProgress: (cb) => subscribe('studiovault:preview:progress', cb),
 });

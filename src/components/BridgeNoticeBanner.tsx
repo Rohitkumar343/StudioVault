@@ -1,11 +1,12 @@
 import React from 'react';
-import { Info, X } from 'lucide-react';
+import { AlertCircle, Info, X } from 'lucide-react';
 
 export interface BridgeNotice {
   id: string;
   title: string;
   message: string;
   channel?: string;
+  variant?: 'info' | 'error';
 }
 
 interface BridgeNoticeBannerProps {
@@ -19,13 +20,27 @@ export const BridgeNoticeBanner: React.FC<BridgeNoticeBannerProps> = ({
 }) => {
   if (!notice) return null;
 
+  const isError = notice.variant === 'error';
+
   return (
     <div
-      role="status"
-      className="fixed bottom-24 right-6 z-40 max-w-sm rounded-xl bg-[#171923] border border-[#2E3347] shadow-2xl p-3.5 flex items-start gap-3"
+      role={isError ? 'alert' : 'status'}
+      className={`fixed bottom-24 right-6 z-40 max-w-sm rounded-xl bg-[#171923] border shadow-2xl p-3.5 flex items-start gap-3 ${
+        isError ? 'border-rose-500/40' : 'border-[#2E3347]'
+      }`}
     >
-      <div className="w-7 h-7 rounded-lg bg-[#251E3E] text-[#C4B5FD] flex items-center justify-center shrink-0 mt-0.5">
-        <Info className="w-4 h-4" />
+      <div
+        className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
+          isError
+            ? 'bg-rose-500/15 text-rose-400'
+            : 'bg-[#251E3E] text-[#C4B5FD]'
+        }`}
+      >
+        {isError ? (
+          <AlertCircle className="w-4 h-4" />
+        ) : (
+          <Info className="w-4 h-4" />
+        )}
       </div>
 
       <div className="min-w-0 flex-1">

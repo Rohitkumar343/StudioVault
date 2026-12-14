@@ -31,6 +31,7 @@ import {
   loadStudioVaultDatabase,
   saveStudioVaultDatabase,
 } from './services/storageService';
+import type { PreviewProgressEvent } from './types/electron';
 import type {
   AppSettings,
   AudioPlaybackState,
@@ -79,6 +80,8 @@ export default function App() {
     inspectedFilesCount: 0,
     discoveredProjectsCount: 0,
   });
+  const [previewGeneration, setPreviewGeneration] =
+    useState<PreviewProgressEvent | null>(null);
 
   const [playback, setPlayback] = useState<AudioPlaybackState>({
     activeProjectId: null,
@@ -1162,17 +1165,114 @@ export default function App() {
     });
   };
 
-  const handleGeneratePreview = async (project: FlProject) => {
-    const result = await electronBridge.renderAudioPreview(
-      project.id,
-      project.filePath,
-      database.settings.previewOutputDirectory
-    );
-    showNotice({
-      title: 'Generate Audio Preview',
-      message: result.message,
-      channel: result.channel,
+  useEffect(() => {
+    if (!electronBridge.isElectronRuntime) return;
+    return electronBridge.onPreviewProgress((event) => {
+      setPreviewGeneration(event);
     });
+  }, []);
+
+  const handleGeneratePreview = async (project: FlProject) => {
+    if (previewGeneration) {
+      showNotice({
+        title: 'Preview Generation Busy',
+        message: 'Wait for the active audio preview render to finish first.',
+      });
+      return;
+    }
+
+    if (!project.filePath || !project.filePath.toLowerCase().endsWith('.flp')) {
+      showNotice({
+        title: 'Invalid Project Path',
+        message: 'A valid local .flp file path is required to generate an audio preview.',
+        variant: 'error',
+      });
+      return;
+    }
+
+    setPreviewGeneration({
+      projectId: project.id,
+      stage: 'validating',
+      message: 'Validating project file and local cache...',
+      progressPercent: 5,
+    });
+
+    try {
+      const result = await electronBridge.renderAudioPreview(
+        project.id,
+        project.filePath,
+        database.settings.previewOutputDirectory,
+        database.settings.flStudioExecutablePath
+      );
+
+      if (!result.ok || !result.data) {
+        showNotice({
+          title: 'Preview Generation Failed',
+          message: result.message,
+          channel: result.channel,
+          variant: 'error',
+        });
+        return;
+      }
+
+      const {
+        playableUrl,
+        outputAudioPath,
+        durationSeconds,
+        waveformPeaks,
+        cached,
+        bitrateKbps,
+      } = result.data;
+      const resolvedSource = playableUrl || outputAudioPath;
+
+      setDatabase((prev) => ({
+        ...prev,
+        projects: prev.projects.map((p) =>
+          p.id === project.id
+            ? {
+                ...p,
+                hasAudioPreview: true,
+                previewFilePath: resolvedSource,
+                previewDurationSeconds:
+                  durationSeconds > 0 ? durationSeconds : p.previewDurationSeconds,
+                waveformPeaks:
+                  waveformPeaks.length > 0 ? waveformPeaks : p.waveformPeaks,
+              }
+            : p
+        ),
+      }));
+
+      audioEngine.loadSource(resolvedSource);
+      audioEngine.setVolume(playback.volume, playback.isMuted);
+      const started = await audioEngine.play();
+
+      setPlayback((prev) => ({
+        ...prev,
+        activeProjectId: project.id,
+        isPlaying: started,
+        currentTimeSeconds: 0,
+        durationSeconds:
+          durationSeconds > 0 ? durationSeconds : project.previewDurationSeconds || 0,
+      }));
+
+      showNotice({
+        title: cached ? 'Cached Preview Loaded' : 'Preview Generated',
+        message: cached
+          ? `Loaded cached ${bitrateKbps} kbps MP3 preview for ${project.displayName}.`
+          : `Rendered ${bitrateKbps} kbps MP3 preview for ${project.displayName}.`,
+      });
+    } catch (err) {
+      showNotice({
+        title: 'Preview Generation Failed',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Unexpected error while generating audio preview.',
+        variant: 'error',
+      });
+    } finally {
+      setPreviewGeneration(null);
+    }
   };
 
   const handleArchiveAsZip = async (project: FlProject) => {
@@ -1462,6 +1562,7 @@ export default function App() {
           <ProjectInspector
             project={selectedProject}
             categories={database.categories}
+            previewGeneration={previewGeneration}
             onClose={() => setInspectorOpen(false)}
             onUpdateProject={handleUpdateProject}
             onOpenInFlStudio={handleOpenInFlStudio}

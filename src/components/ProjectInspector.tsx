@@ -10,6 +10,7 @@ import {
   Folder,
   History,
   Layers,
+  Loader2,
   Music,
   Pencil,
   Play,
@@ -19,12 +20,14 @@ import {
   X,
 } from 'lucide-react';
 import { ProjectArtwork } from '../data/artworks';
+import type { PreviewProgressEvent } from '../types/electron';
 import type { FlProject, FlProjectBackup, ProjectCategory } from '../types/project';
 import { formatDurationCompact, formatShortDate, MUSICAL_KEYS } from '../utils/formatters';
 
 interface ProjectInspectorProps {
   project: FlProject | null;
   categories: ProjectCategory[];
+  previewGeneration?: PreviewProgressEvent | null;
   onClose: () => void;
   onUpdateProject: (projectId: string, updates: Partial<FlProject>) => void;
   onOpenInFlStudio: (project: FlProject) => void;
@@ -38,6 +41,7 @@ interface ProjectInspectorProps {
 export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
   project,
   categories,
+  previewGeneration,
   onClose,
   onUpdateProject,
   onOpenInFlStudio,
@@ -343,14 +347,24 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
           </div>
 
           <div className="grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              onClick={() => onGeneratePreview(project)}
-              className="h-9 px-3 rounded-xl bg-[#171923] hover:bg-[#1F2230] border border-[#262938] text-[12px] font-medium text-[#E5E7EB] inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
-            >
-              <Play className="w-3.5 h-3.5 text-[#9CA3AF]" />
-              <span>Generate Preview</span>
-            </button>
+            {(() => {
+              const isGeneratingThis = previewGeneration?.projectId === project.id;
+              return (
+                <button
+                  type="button"
+                  onClick={() => onGeneratePreview(project)}
+                  disabled={Boolean(previewGeneration)}
+                  className="h-9 px-3 rounded-xl bg-[#171923] hover:bg-[#1F2230] border border-[#262938] text-[12px] font-medium text-[#E5E7EB] inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed"
+                >
+                  {isGeneratingThis ? (
+                    <Loader2 className="w-3.5 h-3.5 text-[#A78BFA] animate-spin" />
+                  ) : (
+                    <Play className="w-3.5 h-3.5 text-[#9CA3AF]" />
+                  )}
+                  <span>{isGeneratingThis ? 'Generating...' : 'Generate Preview'}</span>
+                </button>
+              );
+            })()}
 
             <button
               type="button"
@@ -361,6 +375,31 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
               <span>Archive as ZIP</span>
             </button>
           </div>
+
+          {previewGeneration && previewGeneration.projectId === project.id && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="rounded-xl bg-[#161822] border border-[#2A2D3D] px-3 py-2.5 space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="text-[#D1D5DB] truncate">
+                  {previewGeneration.message}
+                </span>
+                <span className="text-[#A78BFA] font-mono-tabular shrink-0">
+                  {previewGeneration.progressPercent}%
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-[#242736] overflow-hidden">
+                <div
+                  className="h-full bg-[#8B5CF6] transition-all duration-300"
+                  style={{
+                    width: `${Math.max(8, Math.min(100, previewGeneration.progressPercent))}%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Project Notes */}

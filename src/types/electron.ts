@@ -70,10 +70,28 @@ export interface ZipArchiveResult {
   sizeBytes: number;
 }
 
+export type PreviewRenderStage =
+  | 'validating'
+  | 'cache-hit'
+  | 'rendering'
+  | 'encoding'
+  | 'finalizing';
+
+export interface PreviewProgressEvent {
+  projectId: string;
+  stage: PreviewRenderStage;
+  message: string;
+  progressPercent: number;
+}
+
 export interface AudioRenderResult {
   projectId: string;
   outputAudioPath: string;
+  playableUrl: string;
   durationSeconds: number;
+  bitrateKbps: number;
+  waveformPeaks: number[];
+  cached: boolean;
 }
 
 /**
@@ -105,11 +123,12 @@ export interface IElectronBridge {
     filePath: string
   ): Promise<BridgeOperationResult<{ bpm: number }>>;
 
-  // Progressive scan & watcher IPC event subscriptions
+  // Progressive scan, preview render & watcher IPC event subscriptions
   onScanProgress(callback: (event: ScanProgressEvent) => void): () => void;
   onScanBatch(callback: (event: ScanBatchEvent) => void): () => void;
   onScanComplete(callback: (event: ScanCompleteEvent) => void): () => void;
   onWatcherChanged(callback: (event: WatcherChangedEvent) => void): () => void;
+  onPreviewProgress(callback: (event: PreviewProgressEvent) => void): () => void;
 
   // FL Studio & Windows Explorer actions
   openInFLStudio(
@@ -126,7 +145,8 @@ export interface IElectronBridge {
   renderAudioPreview(
     projectId: string,
     projectFilePath: string,
-    outputDirectory: string
+    outputDirectory: string,
+    flStudioExecutablePath?: string
   ): Promise<BridgeOperationResult<AudioRenderResult>>;
   archiveProjectAsZip(
     projectId: string,

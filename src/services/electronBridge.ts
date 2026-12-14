@@ -5,6 +5,7 @@ import type {
   FolderScanOptions,
   FolderScanResult,
   IElectronBridge,
+  PreviewProgressEvent,
   ScanBatchEvent,
   ScanCompleteEvent,
   ScanProgressEvent,
@@ -137,6 +138,13 @@ class ElectronBridgeAdapter implements IElectronBridge {
     return NOOP_UNSUBSCRIBE;
   }
 
+  onPreviewProgress(callback: (event: PreviewProgressEvent) => void): () => void {
+    if (window.studioVault?.onPreviewProgress) {
+      return window.studioVault.onPreviewProgress(callback);
+    }
+    return NOOP_UNSUBSCRIBE;
+  }
+
   async openInFLStudio(
     projectFilePath: string,
     flStudioExecutablePath: string
@@ -191,18 +199,24 @@ class ElectronBridgeAdapter implements IElectronBridge {
   async renderAudioPreview(
     projectId: string,
     projectFilePath: string,
-    outputDirectory: string
+    outputDirectory: string,
+    flStudioExecutablePath = ''
   ): Promise<BridgeOperationResult<AudioRenderResult>> {
     if (window.studioVault) {
-      return window.studioVault.renderAudioPreview(projectId, projectFilePath, outputDirectory);
+      return window.studioVault.renderAudioPreview(
+        projectId,
+        projectFilePath,
+        outputDirectory,
+        flStudioExecutablePath
+      );
     }
     return {
       supported: false,
       ok: false,
       channel: 'studiovault:fl:render-preview',
-      payload: { projectId, projectFilePath, outputDirectory },
+      payload: { projectId, projectFilePath, outputDirectory, flStudioExecutablePath },
       message:
-        'Automated FL Studio CLI audio rendering requires the Electron desktop shell.',
+        'Preview generation runs FL Studio locally on your machine and requires the Electron desktop app (npm run electron:dev).',
     };
   }
 

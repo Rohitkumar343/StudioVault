@@ -1,18 +1,38 @@
-const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, protocol, shell } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
+const { Readable } = require('node:stream');
 const { Worker } = require('node:worker_threads');
+const { generateProjectPreview } = require('./previewService.cjs');
 
 const DB_FILENAME = 'studiovault-metadata.json';
 const activeFolderScans = new Set();
 const activeWatchers = new Map();
 const watcherDebounceTimers = new Map();
+const allowedPreviewDirs = new Set();
 let mainWindow = null;
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'studiovault-media',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      stream: true,
+      corsEnabled: true,
+    },
+  },
+]);
 
 function getDbPath() {
   return path.join(app.getPath('userData'), DB_FILENAME);
+}
+
+function getDefaultPreviewCacheDir() {
+  return path.join(app.getPath('userData'), 'preview-cache');
 }
 
 function sendToRenderer(channel, payload) {
@@ -238,11 +258,105 @@ function configureWatchers(enabled, folderPaths, options) {
   }
 }
 
+function registerAllowedPreviewDirFromDb(database) {
+  const dir = database?.settings?.previewOutputDirectory;
+  if (typeof dir === 'string' && dir.trim()) {
+    allowedPreviewDirs.add(path.resolve(dir.trim()));
+  }
+}
+
+function registerMediaProtocol() {
+  const AUDIO_MIME_TYPES = {
+    '.mp3': 'audio/mpeg',
+    '.wav': 'audio/wav',
+    '.ogg': 'audio/ogg',
+    '.flac': 'audio/flac',
+  };
+
+  protocol.handle('studiovault-media', async (request) => {
+    try {
+      const parsed = new URL(request.url);
+      if (parsed.hostname !== 'preview') {
+        return new Response('Forbidden', { status: 403 });
+      }
+      const fileParam = parsed.searchParams.get('file');
+      if (!fileParam) {
+        return new Response('Missing file parameter', { status: 400 });
+      }
+
+      const targetPath = path.resolve(fileParam);
+      const ext = path.extname(targetPath).toLowerCase();
+      const mimeType = AUDIO_MIME_TYPES[ext];
+      if (!mimeType) {
+        return new Response('Unsupported media type', { status: 403 });
+      }
+
+      const normTarget = normalizePathKey(targetPath);
+      const isAllowed = Array.from(allowedPreviewDirs).some((dir) => {
+        const normDir = normalizePathKey(dir);
+        return normDir && normTarget.startsWith(`${normDir}\\`);
+      });
+      if (!isAllowed) {
+        return new Response('Access denied outside preview cache', { status: 403 });
+      }
+
+      const stat = await fsp.stat(targetPath);
+      if (!stat.isFile()) {
+        return new Response('Not found', { status: 404 });
+      }
+
+      const rangeHeader = request.headers.get('range');
+      if (rangeHeader) {
+        const match = /^bytes=(\d+)-(\d*)$/i.exec(rangeHeader.trim());
+        if (match) {
+          const start = Number(match[1]);
+          const end = match[2]
+            ? Math.min(stat.size - 1, Number(match[2]))
+            : stat.size - 1;
+          if (start >= stat.size || start > end) {
+            return new Response('Range Not Satisfiable', {
+              status: 416,
+              headers: { 'Content-Range': `bytes */${stat.size}` },
+            });
+          }
+          const chunkSize = end - start + 1;
+          const stream = Readable.toWeb(
+            fs.createReadStream(targetPath, { start, end })
+          );
+          return new Response(stream, {
+            status: 206,
+            headers: {
+              'Content-Type': mimeType,
+              'Content-Length': String(chunkSize),
+              'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+              'Accept-Ranges': 'bytes',
+            },
+          });
+        }
+      }
+
+      const stream = Readable.toWeb(fs.createReadStream(targetPath));
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          'Content-Type': mimeType,
+          'Content-Length': String(stat.size),
+          'Accept-Ranges': 'bytes',
+        },
+      });
+    } catch {
+      return new Response('Audio preview not found', { status: 404 });
+    }
+  });
+}
+
 function registerIpcHandlers() {
   ipcMain.handle('studiovault:db:load', async () => {
     try {
       const raw = await fsp.readFile(getDbPath(), 'utf8');
-      return JSON.parse(raw);
+      const parsed = JSON.parse(raw);
+      registerAllowedPreviewDirFromDb(parsed);
+      return parsed;
     } catch {
       return null;
     }
@@ -250,6 +364,7 @@ function registerIpcHandlers() {
 
   ipcMain.handle('studiovault:db:save', async (_event, database) => {
     try {
+      registerAllowedPreviewDirFromDb(database);
       await fsp.writeFile(getDbPath(), JSON.stringify(database, null, 2), 'utf8');
       return { supported: true, ok: true, channel: 'studiovault:db:save', message: 'Saved.' };
     } catch (err) {
@@ -407,6 +522,26 @@ function registerIpcHandlers() {
       }
     }
   );
+
+  ipcMain.handle(
+    'studiovault:fl:render-preview',
+    async (
+      _event,
+      { projectId, projectFilePath, outputDirectory, flStudioExecutablePath }
+    ) => {
+      return generateProjectPreview({
+        projectId,
+        projectFilePath,
+        outputDirectory,
+        flStudioExecutablePath,
+        defaultCacheDir: getDefaultPreviewCacheDir(),
+        allowedPreviewDirs,
+        onProgress: (progress) => {
+          sendToRenderer('studiovault:preview:progress', progress);
+        },
+      });
+    }
+  );
 }
 
 function createWindow() {
@@ -451,6 +586,8 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  allowedPreviewDirs.add(path.resolve(getDefaultPreviewCacheDir()));
+  registerMediaProtocol();
   registerIpcHandlers();
   createWindow();
 
