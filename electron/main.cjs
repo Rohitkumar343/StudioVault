@@ -263,10 +263,13 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('studiovault:dialog:select-folder', async () => {
-    const result = await dialog.showOpenDialog(mainWindow, {
+    const dialogOptions = {
       title: 'Select FL Studio Projects Folder',
       properties: ['openDirectory'],
-    });
+    };
+    const result = mainWindow
+      ? await dialog.showOpenDialog(mainWindow, dialogOptions)
+      : await dialog.showOpenDialog(dialogOptions);
     if (result.canceled || result.filePaths.length === 0) {
       return {
         supported: true,
@@ -311,6 +314,15 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('studiovault:fl:read-metadata', async (_event, filePath) => {
+    if (typeof filePath !== 'string' || !filePath.trim()) {
+      return {
+        supported: true,
+        ok: false,
+        channel: 'studiovault:fl:read-metadata',
+        message: 'Invalid project file path.',
+        data: { bpm: 0 },
+      };
+    }
     const bpm = await readFlpBpmLazy(filePath);
     return {
       supported: true,
@@ -325,6 +337,9 @@ function registerIpcHandlers() {
     'studiovault:fl:open-project',
     async (_event, { projectFilePath, flStudioExecutablePath }) => {
       try {
+        if (typeof projectFilePath !== 'string' || !projectFilePath.trim()) {
+          throw new Error('Invalid project file path.');
+        }
         if (flStudioExecutablePath && fs.existsSync(flStudioExecutablePath)) {
           const child = spawn(flStudioExecutablePath, [projectFilePath], {
             detached: true,
@@ -352,7 +367,9 @@ function registerIpcHandlers() {
   );
 
   ipcMain.handle('studiovault:shell:reveal-in-explorer', async (_event, targetPath) => {
-    shell.showItemInFolder(targetPath);
+    if (typeof targetPath === 'string' && targetPath.trim()) {
+      shell.showItemInFolder(targetPath);
+    }
     return {
       supported: true,
       ok: true,
@@ -365,6 +382,12 @@ function registerIpcHandlers() {
     'studiovault:fl:restore-backup',
     async (_event, { backupFilePath, targetProjectFilePath }) => {
       try {
+        if (
+          typeof backupFilePath !== 'string' ||
+          typeof targetProjectFilePath !== 'string'
+        ) {
+          throw new Error('Invalid backup or target path.');
+        }
         await fsp.copyFile(backupFilePath, targetProjectFilePath);
         return {
           supported: true,
@@ -393,30 +416,60 @@ function createWindow() {
     minWidth: 1080,
     minHeight: 700,
     backgroundColor: '#0B0C10',
+    autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
     },
   });
 
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
   const devUrl = process.env.STUDIOVAULT_DEV_URL || 'http://localhost:5174';
-  if (!app.isPackaged) {
-    void mainWindow.loadURL(devUrl);
-  } else {
-    void mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
-  }
+  let retryCount = 0;
+
+  mainWindow.webContents.on('did-fail-load', () => {
+    if (retryCount < 10 && mainWindow && !mainWindow.isDestroyed()) {
+      retryCount += 1;
+      setTimeout(() => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          void mainWindow.loadURL(devUrl);
+        }
+      }, 400);
+    }
+  });
+
+  void mainWindow.loadURL(devUrl);
 }
 
 app.whenReady().then(() => {
   registerIpcHandlers();
   createWindow();
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+    }
+  });
 });
 
 app.on('window-all-closed', () => {
   for (const watcher of activeWatchers.values()) {
     watcher.close();
   }
+  activeWatchers.clear();
+  for (const timer of watcherDebounceTimers.values()) {
+    clearTimeout(timer);
+  }
+  watcherDebounceTimers.clear();
   if (process.platform !== 'darwin') {
     app.quit();
   }
