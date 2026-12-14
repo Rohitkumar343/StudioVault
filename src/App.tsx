@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FolderOpen, FolderPlus, RefreshCw, Search } from 'lucide-react';
-import { AddFolderModal } from './components/AddFolderModal';
 import { AudioPlayerBar } from './components/AudioPlayerBar';
 import { BridgeNoticeBanner, type BridgeNotice } from './components/BridgeNoticeBanner';
 import { CategoriesSidebar } from './components/CategoriesSidebar';
@@ -14,6 +13,12 @@ import { SettingsModal } from './components/SettingsModal';
 import { INITIAL_DATABASE } from './data/initialDatabase';
 import { audioEngine } from './services/audioEngine';
 import { electronBridge } from './services/electronBridge';
+import {
+  buildProjectsFromFileList,
+  collectFilesFromDirectoryHandle,
+  type DirectoryHandleLike,
+  type ScannedFolderBundle,
+} from './services/folderScanner';
 import {
   clearStudioVaultDatabase,
   loadStudioVaultDatabase,
@@ -30,7 +35,6 @@ import type {
   SortField,
   StudioVaultDatabase,
   ViewMode,
-  WatchedFolder,
 } from './types/project';
 
 interface ContextMenuState {
@@ -58,7 +62,6 @@ export default function App() {
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [isAddFolderOpen, setIsAddFolderOpen] = useState(false);
   const [bridgeNotice, setBridgeNotice] = useState<BridgeNotice | null>(null);
 
   const [playback, setPlayback] = useState<AudioPlaybackState>({
@@ -73,6 +76,8 @@ export default function App() {
   });
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+  const directoryHandlesRef = useRef<Map<string, DirectoryHandleLike>>(new Map());
   const noticeTimerRef = useRef<number | null>(null);
 
   const showNotice = useCallback((notice: Omit<BridgeNotice, 'id'>) => {
@@ -90,9 +95,21 @@ export default function App() {
     let active = true;
     loadStudioVaultDatabase().then((loaded) => {
       if (!active) return;
-      setDatabase(loaded);
-      setViewMode(loaded.settings.defaultViewMode ?? 'grid');
-      const firstProject = loaded.projects.find((p) => !p.isArchived) ?? loaded.projects[0] ?? null;
+      // Clear ephemeral browser blob URLs that do not persist across page reloads
+      const sanitizedProjects = loaded.projects.map((p) =>
+        p.previewFilePath?.startsWith('blob:')
+          ? { ...p, hasAudioPreview: false, previewFilePath: null }
+          : p
+      );
+      const cleanDb: StudioVaultDatabase = {
+        ...loaded,
+        projects: sanitizedProjects,
+      };
+      setDatabase(cleanDb);
+      setViewMode(cleanDb.settings.defaultViewMode ?? 'grid');
+
+      const firstProject =
+        cleanDb.projects.find((p) => !p.isArchived) ?? cleanDb.projects[0] ?? null;
       setSelectedProjectId(firstProject ? firstProject.id : null);
       if (firstProject && firstProject.hasAudioPreview && firstProject.previewFilePath) {
         audioEngine.loadSource(firstProject.previewFilePath);
@@ -136,15 +153,30 @@ export default function App() {
     return map;
   }, [database.categories]);
 
+  const folderMap = useMemo(() => {
+    const map = new Map<string, (typeof database.watchedFolders)[number]>();
+    for (const folder of database.watchedFolders) {
+      map.set(folder.id, folder);
+    }
+    return map;
+  }, [database.watchedFolders]);
+
   const counts = useMemo(() => {
     const activeProjects = database.projects.filter((p) => !p.isArchived);
     const byCategory: Record<string, number> = {};
     for (const cat of database.categories) {
       byCategory[cat.id] = 0;
     }
+    const byFolder: Record<string, number> = {};
+    for (const f of database.watchedFolders) {
+      byFolder[f.id] = 0;
+    }
     for (const p of activeProjects) {
       if (p.categoryId && byCategory[p.categoryId] !== undefined) {
         byCategory[p.categoryId] += 1;
+      }
+      if (p.folderId && byFolder[p.folderId] !== undefined) {
+        byFolder[p.folderId] += 1;
       }
     }
     return {
@@ -153,8 +185,9 @@ export default function App() {
       recent: activeProjects.filter((p) => p.lastOpenedAt !== null).length,
       archived: database.projects.filter((p) => p.isArchived).length,
       byCategory,
+      byFolder,
     };
-  }, [database.projects, database.categories]);
+  }, [database.projects, database.categories, database.watchedFolders]);
 
   const filteredProjects = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -166,6 +199,12 @@ export default function App() {
         if (project.isArchived) return false;
         if (filterSelection.type === 'favorites' && !project.isFavorite) return false;
         if (filterSelection.type === 'recent' && !project.lastOpenedAt) return false;
+        if (
+          filterSelection.type === 'folder' &&
+          project.folderId !== filterSelection.folderId
+        ) {
+          return false;
+        }
         if (
           filterSelection.type === 'category' &&
           project.categoryId !== filterSelection.categoryId
@@ -219,10 +258,12 @@ export default function App() {
         return 'Recent Projects';
       case 'archived':
         return 'Archived Projects';
+      case 'folder':
+        return folderMap.get(filterSelection.folderId)?.label ?? 'Folder';
       case 'category':
         return categoryMap.get(filterSelection.categoryId)?.name ?? 'Category';
     }
-  }, [filterSelection, categoryMap]);
+  }, [filterSelection, categoryMap, folderMap]);
 
   const selectedProject = useMemo(
     () => database.projects.find((p) => p.id === selectedProjectId) ?? null,
@@ -248,7 +289,7 @@ export default function App() {
       if (!project.hasAudioPreview || !project.previewFilePath) {
         showNotice({
           title: 'No Audio Preview Available',
-          message: `No preview file is linked for ${project.displayName}. Use Generate Preview once connected to the Electron FL Studio bridge.`,
+          message: `No preview file is linked for ${project.displayName}. Place a matching .mp3/.wav in the same folder or use Generate Preview in Electron.`,
         });
         return;
       }
@@ -353,6 +394,219 @@ export default function App() {
       }
     );
   }, [playback.isRepeat, activeAudioProject, startPlaybackForProject, showNotice]);
+
+  // Apply scanned folder bundle into state & select folder in sidebar
+  const applyScannedFolder = useCallback(
+    (bundle: ScannedFolderBundle) => {
+      setDatabase((prev) => {
+        const existingFolder = prev.watchedFolders.find(
+          (f) =>
+            f.id === bundle.folder.id ||
+            f.path.toLowerCase() === bundle.folder.path.toLowerCase()
+        );
+        const targetFolderId = existingFolder?.id ?? bundle.folder.id;
+
+        const normalizedFolder = {
+          ...bundle.folder,
+          id: targetFolderId,
+        };
+
+        const normalizedProjects = bundle.projects.map((p) => ({
+          ...p,
+          folderId: targetFolderId,
+        }));
+
+        // Preserve user metadata (category, tags, notes, favorite, bpm if edited) on re-scan
+        const existingByPath = new Map(
+          prev.projects.map((p) => [p.filePath.toLowerCase(), p])
+        );
+        const mergedFolderProjects = normalizedProjects.map((incoming) => {
+          const match = existingByPath.get(incoming.filePath.toLowerCase());
+          if (!match) return incoming;
+          return {
+            ...match,
+            modifiedAt: incoming.modifiedAt,
+            bpm: match.bpm > 0 ? match.bpm : incoming.bpm,
+            hasAudioPreview: incoming.hasAudioPreview || match.hasAudioPreview,
+            previewFilePath: incoming.previewFilePath ?? match.previewFilePath,
+          };
+        });
+
+        const otherProjects = prev.projects.filter(
+          (p) => p.folderId !== targetFolderId
+        );
+
+        const nextFolders = existingFolder
+          ? prev.watchedFolders.map((f) =>
+              f.id === targetFolderId ? normalizedFolder : f
+            )
+          : [...prev.watchedFolders, normalizedFolder];
+
+        return {
+          ...prev,
+          watchedFolders: nextFolders,
+          projects: [...otherProjects, ...mergedFolderProjects],
+        };
+      });
+
+      setFilterSelection({ type: 'folder', folderId: bundle.folder.id });
+      setRailSection('library');
+
+      if (bundle.projects.length > 0) {
+        setSelectedProjectId(bundle.projects[0].id);
+        setInspectorOpen(true);
+        showNotice({
+          title: 'Folder Added',
+          message: `Added "${bundle.folder.label}" and indexed ${bundle.projects.length} FL Studio ${
+            bundle.projects.length === 1 ? 'project' : 'projects'
+          }.`,
+        });
+      } else {
+        showNotice({
+          title: 'Folder Added',
+          message: `Added "${bundle.folder.label}". No .flp files were found inside this folder.`,
+        });
+      }
+    },
+    [showNotice]
+  );
+
+  // Open OS Folder Selection Dialog Box directly
+  const handleAddFolderDialog = useCallback(async () => {
+    if (electronBridge.isElectronRuntime) {
+      const result = await electronBridge.selectFolderDialog();
+      if (result.ok && result.data) {
+        const picked = result.data;
+        setDatabase((prev) => ({
+          ...prev,
+          watchedFolders: [...prev.watchedFolders, picked],
+        }));
+        setFilterSelection({ type: 'folder', folderId: picked.id });
+      }
+      return;
+    }
+
+    const win = window as unknown as {
+      showDirectoryPicker?: (opts?: { mode?: 'read' | 'readwrite' }) => Promise<DirectoryHandleLike>;
+    };
+
+    // Use native File System Access API directly when top-level window (e.g. localhost)
+    if (window.self === window.top && typeof win.showDirectoryPicker === 'function') {
+      try {
+        const dirHandle = await win.showDirectoryPicker({ mode: 'read' });
+        const folderId = `fld-${Date.now()}`;
+        directoryHandlesRef.current.set(folderId, dirHandle);
+        const files = await collectFilesFromDirectoryHandle(dirHandle);
+        const bundle = await buildProjectsFromFileList(files, folderId, dirHandle.name);
+        if (bundle) {
+          applyScannedFolder(bundle);
+        } else {
+          // Empty folder selected via showDirectoryPicker
+          const emptyFolder = {
+            id: folderId,
+            label: dirHandle.name,
+            path: dirHandle.name,
+            watchEnabled: true,
+            lastScannedAt: new Date().toISOString(),
+            projectCount: 0,
+          };
+          setDatabase((prev) => ({
+            ...prev,
+            watchedFolders: [...prev.watchedFolders, emptyFolder],
+          }));
+          setFilterSelection({ type: 'folder', folderId });
+          showNotice({
+            title: 'Folder Added',
+            message: `Added "${dirHandle.name}". This folder is currently empty.`,
+          });
+        }
+        return;
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') {
+          return;
+        }
+        // Fallback to directory file input if blocked
+      }
+    }
+
+    // Standard OS directory chooser input (works reliably inside iframes and all desktop browsers)
+    if (folderInputRef.current) {
+      folderInputRef.current.value = '';
+      folderInputRef.current.click();
+    }
+  }, [applyScannedFolder, showNotice]);
+
+  const handleFolderInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = e.target.files;
+    if (!fileList || fileList.length === 0) return;
+
+    const files = Array.from(fileList);
+    const firstRel = files[0].webkitRelativePath || '';
+    const folderLabel = firstRel.includes('/') ? firstRel.split('/')[0] : 'Selected Folder';
+
+    const existing = database.watchedFolders.find(
+      (f) => f.label.toLowerCase() === folderLabel.toLowerCase()
+    );
+    const bundle = await buildProjectsFromFileList(
+      files,
+      existing?.id,
+      folderLabel
+    );
+    if (bundle) {
+      applyScannedFolder(bundle);
+    }
+  };
+
+  // Scan button handler
+  const handleScanFolders = async () => {
+    if (electronBridge.isElectronRuntime) {
+      const folderPaths = database.watchedFolders.map((f) => f.path);
+      const result = await electronBridge.scanWatchedFolders(folderPaths);
+      showNotice({
+        title: 'Folder Scan',
+        message: result.message,
+        channel: result.channel,
+      });
+      return;
+    }
+
+    if (directoryHandlesRef.current.size > 0) {
+      let totalFound = 0;
+      for (const [folderId, dirHandle] of directoryHandlesRef.current.entries()) {
+        const files = await collectFilesFromDirectoryHandle(dirHandle);
+        const bundle = await buildProjectsFromFileList(files, folderId, dirHandle.name);
+        if (bundle) {
+          totalFound += bundle.projects.length;
+          applyScannedFolder(bundle);
+        }
+      }
+      showNotice({
+        title: 'Scan Complete',
+        message: `Scanned connected folders and found ${totalFound} FL Studio ${
+          totalFound === 1 ? 'project' : 'projects'
+        }.`,
+      });
+      return;
+    }
+
+    // Prompt folder picker directly if no directory handle is currently active in browser
+    void handleAddFolderDialog();
+  };
+
+  const handleRemoveFolder = (folderId: string) => {
+    directoryHandlesRef.current.delete(folderId);
+    setDatabase((prev) => ({
+      ...prev,
+      watchedFolders: prev.watchedFolders.filter((f) => f.id !== folderId),
+      projects: prev.projects.filter((p) => p.folderId !== folderId),
+    }));
+    if (filterSelection.type === 'folder' && filterSelection.folderId === folderId) {
+      setFilterSelection({ type: 'all' });
+    }
+    if (selectedProject && selectedProject.folderId === folderId) {
+      setSelectedProjectId(null);
+    }
+  };
 
   // Rail & Sidebar Navigation Handlers
   const handleSelectRailSection = (section: PrimaryRailSection) => {
@@ -510,57 +764,6 @@ export default function App() {
     });
   };
 
-  const handleScanFolders = async () => {
-    const folderPaths = database.watchedFolders.map((f) => f.path);
-    const result = await electronBridge.scanWatchedFolders(folderPaths);
-    showNotice({
-      title: 'Folder Scan',
-      message: result.message,
-      channel: result.channel,
-    });
-  };
-
-  const handleNativeFolderPicker = async () => {
-    const result = await electronBridge.selectFolderDialog();
-    if (result.ok && result.data) {
-      const folder = result.data;
-      setDatabase((prev) => ({
-        ...prev,
-        watchedFolders: [...prev.watchedFolders, folder],
-      }));
-      setIsAddFolderOpen(false);
-    } else {
-      showNotice({
-        title: 'Electron Folder Dialog',
-        message: result.message,
-        channel: result.channel,
-      });
-    }
-  };
-
-  const handleConfirmAddFolder = (
-    label: string,
-    path: string,
-    watchEnabled: boolean
-  ) => {
-    const newFolder: WatchedFolder = {
-      id: `fld-${Date.now()}`,
-      label,
-      path,
-      watchEnabled,
-      lastScannedAt: null,
-      projectCount: 0,
-    };
-    setDatabase((prev) => ({
-      ...prev,
-      watchedFolders: [...prev.watchedFolders, newFolder],
-    }));
-    showNotice({
-      title: 'Folder Registered in Metadata',
-      message: `Added "${path}" to local metadata. Run Scan inside the Electron desktop shell to index .flp files.`,
-    });
-  };
-
   const handleSaveSettings = (nextSettings: AppSettings) => {
     setDatabase((prev) => ({ ...prev, settings: nextSettings }));
     void electronBridge.setFilesystemWatcher(
@@ -571,6 +774,7 @@ export default function App() {
 
   const handleClearMetadata = async () => {
     const fresh = await clearStudioVaultDatabase();
+    directoryHandlesRef.current.clear();
     audioEngine.pause();
     audioEngine.loadSource(null);
     setDatabase(fresh);
@@ -593,6 +797,16 @@ export default function App() {
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#0B0C10] text-[#F3F4F6] overflow-hidden">
+      {/* Hidden native OS directory picker input */}
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        onChange={handleFolderInputChange}
+        className="hidden"
+        {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+      />
+
       {/* Top Desktop Header Bar */}
       <header className="h-14 shrink-0 bg-[#101116] border-b border-[#1E202B] px-4 flex items-center justify-between select-none">
         <div className="flex items-center gap-3">
@@ -644,12 +858,15 @@ export default function App() {
           onSelectSection={handleSelectRailSection}
         />
 
-        {/* 2. Categories Sidebar */}
+        {/* 2. Categories & Folders Sidebar */}
         <CategoriesSidebar
           categories={database.categories}
+          watchedFolders={database.watchedFolders}
           selection={filterSelection}
           onSelect={handleSidebarSelect}
           counts={counts}
+          onAddFolder={handleAddFolderDialog}
+          onRemoveFolder={handleRemoveFolder}
           onAddCategory={handleAddCategory}
           onUpdateCategory={handleUpdateCategory}
           onDeleteCategory={handleDeleteCategory}
@@ -667,7 +884,7 @@ export default function App() {
             onViewModeChange={setViewMode}
             sortField={sortField}
             onSortFieldChange={setSortField}
-            onAddFolder={() => setIsAddFolderOpen(true)}
+            onAddFolder={handleAddFolderDialog}
             onScanFolders={handleScanFolders}
           />
 
@@ -680,6 +897,8 @@ export default function App() {
                 <h2 className="text-[16px] font-semibold text-[#F3F4F6]">
                   {searchQuery
                     ? 'No matching projects'
+                    : filterSelection.type === 'folder'
+                    ? 'No .flp projects in this folder'
                     : database.projects.length === 0
                     ? 'No FL Studio projects indexed yet'
                     : 'No projects in this view'}
@@ -687,8 +906,10 @@ export default function App() {
                 <p className="text-[13px] text-[#6B7280] mt-1.5 max-w-md leading-relaxed">
                   {searchQuery
                     ? `No projects matched "${searchQuery}". Try adjusting or clearing your search query.`
+                    : filterSelection.type === 'folder'
+                    ? 'This folder does not contain any .flp project files yet.'
                     : database.projects.length === 0
-                    ? 'Add a Windows folder containing your .flp projects and run a scan through the Electron desktop bridge to populate your library.'
+                    ? 'Click Add Folder to open the folder dialog and select a directory containing your FL Studio (.flp) projects.'
                     : 'There are currently no projects assigned to this filter.'}
                 </p>
 
@@ -705,7 +926,7 @@ export default function App() {
                     <div className="mt-5 flex items-center gap-2.5">
                       <button
                         type="button"
-                        onClick={() => setIsAddFolderOpen(true)}
+                        onClick={handleAddFolderDialog}
                         className="h-9 px-4 rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] text-[13px] font-semibold text-white inline-flex items-center gap-2 transition-colors"
                       >
                         <FolderPlus className="w-4 h-4" />
@@ -862,14 +1083,6 @@ export default function App() {
         />
       )}
 
-      {/* Modals & Electron IPC Notice */}
-      <AddFolderModal
-        isOpen={isAddFolderOpen}
-        onClose={() => setIsAddFolderOpen(false)}
-        onConfirmFolder={handleConfirmAddFolder}
-        onRequestNativePicker={handleNativeFolderPicker}
-      />
-
       <SettingsModal
         isOpen={isSettingsOpen}
         settings={database.settings}
@@ -879,7 +1092,7 @@ export default function App() {
         onSaveSettings={handleSaveSettings}
         onAddFolderClick={() => {
           setIsSettingsOpen(false);
-          setIsAddFolderOpen(true);
+          void handleAddFolderDialog();
         }}
         onToggleFolderWatch={(folderId) =>
           setDatabase((prev) => ({
@@ -889,12 +1102,7 @@ export default function App() {
             ),
           }))
         }
-        onRemoveFolder={(folderId) =>
-          setDatabase((prev) => ({
-            ...prev,
-            watchedFolders: prev.watchedFolders.filter((f) => f.id !== folderId),
-          }))
-        }
+        onRemoveFolder={handleRemoveFolder}
         onResetMetadata={handleClearMetadata}
       />
 

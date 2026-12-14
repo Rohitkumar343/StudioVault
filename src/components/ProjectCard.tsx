@@ -86,10 +86,14 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
           </h3>
           <p className="text-[11px] text-[#8C92A4] mt-1 flex items-center gap-1.5 tabular-nums truncate">
             <span>{formatShortDate(project.modifiedAt)}</span>
+            {project.timeSpentMinutes > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{formatDurationCompact(project.timeSpentMinutes)}</span>
+              </>
+            )}
             <span aria-hidden="true">·</span>
-            <span>{formatDurationCompact(project.timeSpentMinutes)}</span>
-            <span aria-hidden="true">·</span>
-            <span>{project.bpm} BPM</span>
+            <span>{project.bpm > 0 ? `${project.bpm} BPM` : '— BPM'}</span>
           </p>
         </div>
 

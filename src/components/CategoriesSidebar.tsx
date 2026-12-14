@@ -4,6 +4,7 @@ import {
   Check,
   Clock,
   Folder,
+  FolderOpen,
   Pencil,
   Plus,
   Star,
@@ -14,11 +15,13 @@ import type {
   CategoryColorToken,
   LibraryFilterSelection,
   ProjectCategory,
+  WatchedFolder,
 } from '../types/project';
 import { CATEGORY_COLOR_DOT, CATEGORY_COLOR_OPTIONS } from '../utils/formatters';
 
 interface CategoriesSidebarProps {
   categories: ProjectCategory[];
+  watchedFolders: WatchedFolder[];
   selection: LibraryFilterSelection;
   onSelect: (selection: LibraryFilterSelection) => void;
   counts: {
@@ -27,7 +30,10 @@ interface CategoriesSidebarProps {
     recent: number;
     archived: number;
     byCategory: Record<string, number>;
+    byFolder: Record<string, number>;
   };
+  onAddFolder: () => void;
+  onRemoveFolder: (folderId: string) => void;
   onAddCategory: (name: string, color: CategoryColorToken) => void;
   onUpdateCategory: (categoryId: string, name: string, color: CategoryColorToken) => void;
   onDeleteCategory: (categoryId: string) => void;
@@ -35,9 +41,12 @@ interface CategoriesSidebarProps {
 
 export const CategoriesSidebar: React.FC<CategoriesSidebarProps> = ({
   categories,
+  watchedFolders,
   selection,
   onSelect,
   counts,
+  onAddFolder,
+  onRemoveFolder,
   onAddCategory,
   onUpdateCategory,
   onDeleteCategory,
@@ -89,7 +98,7 @@ export const CategoriesSidebar: React.FC<CategoriesSidebarProps> = ({
       className="w-56 shrink-0 bg-[#121318] border-r border-[#1E202B] flex flex-col py-4 px-3 overflow-y-auto select-none"
     >
       {/* Projects Quick Filters */}
-      <div className="mb-6">
+      <div className="mb-5">
         <h2 className="px-3 mb-2 text-[12px] font-semibold text-[#6B7280] tracking-tight">
           Projects
         </h2>
@@ -130,6 +139,81 @@ export const CategoriesSidebar: React.FC<CategoriesSidebarProps> = ({
             <span className="text-[12px] text-[#6B7280] tabular-nums">{counts.recent}</span>
           </button>
         </nav>
+      </div>
+
+      {/* Added / Watched Folders */}
+      <div className="mb-5">
+        <div className="flex items-center justify-between px-3 mb-2">
+          <h2 className="text-[12px] font-semibold text-[#6B7280] tracking-tight">
+            Folders
+          </h2>
+          <button
+            type="button"
+            onClick={onAddFolder}
+            title="Add Folder"
+            aria-label="Add Folder"
+            className="w-6 h-6 rounded-md bg-[#1B1D26] hover:bg-[#252836] border border-[#262936] flex items-center justify-center text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors"
+          >
+            <Plus className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <div className="space-y-1">
+          {watchedFolders.length === 0 ? (
+            <button
+              type="button"
+              onClick={onAddFolder}
+              className="w-full px-3 py-2 text-left text-[12px] text-[#6B7280] hover:text-[#9CA3AF] rounded-lg hover:bg-[#191B24] transition-colors"
+            >
+              No folders added. Click + to select one.
+            </button>
+          ) : (
+            watchedFolders.map((folder) => {
+              const isSelected =
+                selection.type === 'folder' && selection.folderId === folder.id;
+              const folderCount = counts.byFolder[folder.id] ?? folder.projectCount ?? 0;
+
+              return (
+                <div
+                  key={folder.id}
+                  onClick={() => onSelect({ type: 'folder', folderId: folder.id })}
+                  title={folder.path}
+                  className={`group flex items-center justify-between px-3 py-2 rounded-lg text-[13px] font-medium transition-colors duration-150 cursor-pointer ${
+                    isSelected
+                      ? 'bg-[#222532] text-[#F3F4F6] border border-[#2F3346]'
+                      : 'text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-[#191B24] border border-transparent'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <FolderOpen
+                      className={`w-4 h-4 shrink-0 ${
+                        isSelected ? 'text-[#A78BFA]' : 'text-[#8C92A4]'
+                      }`}
+                    />
+                    <span className="truncate">{folder.label}</span>
+                  </span>
+                  <span className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onRemoveFolder(folder.id);
+                      }}
+                      title={`Remove ${folder.label}`}
+                      aria-label={`Remove ${folder.label}`}
+                      className="opacity-0 group-hover:opacity-100 p-1 rounded text-[#6B7280] hover:text-rose-400 hover:bg-[#282C3C] transition-opacity"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                    <span className="text-[12px] text-[#6B7280] tabular-nums min-w-[1.25rem] text-right">
+                      {folderCount}
+                    </span>
+                  </span>
+                </div>
+              );
+            })
+          )}
+        </div>
       </div>
 
       {/* User-Created Editable Categories */}

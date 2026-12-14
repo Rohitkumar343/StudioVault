@@ -86,15 +86,19 @@ export const ProjectListRow: React.FC<ProjectListRowProps> = ({
 
       {/* BPM & Key */}
       <div className="hidden lg:block w-28 shrink-0 text-[12px] text-[#9CA3AF] tabular-nums">
-        <span>{project.bpm} BPM</span>
+        <span>{project.bpm > 0 ? `${project.bpm} BPM` : '— BPM'}</span>
         <span className="text-[#4B5563] mx-1.5">·</span>
         <span>{project.musicalKey}</span>
       </div>
 
       {/* Duration & Date */}
       <div className="hidden sm:block w-36 shrink-0 text-right text-[12px] text-[#8C92A4] tabular-nums">
-        <span>{formatDurationCompact(project.timeSpentMinutes)}</span>
-        <span className="text-[#4B5563] mx-1.5">·</span>
+        {project.timeSpentMinutes > 0 && (
+          <>
+            <span>{formatDurationCompact(project.timeSpentMinutes)}</span>
+            <span className="text-[#4B5563] mx-1.5">·</span>
+          </>
+        )}
         <span>{formatShortDate(project.modifiedAt)}</span>
       </div>
 

@@ -88,6 +88,7 @@ export type LibraryFilterSelection =
   | { type: 'favorites' }
   | { type: 'recent' }
   | { type: 'archived' }
+  | { type: 'folder'; folderId: string }
   | { type: 'category'; categoryId: string };
 
 export type SortField = 'modifiedAt' | 'displayName' | 'bpm' | 'timeSpentMinutes';
