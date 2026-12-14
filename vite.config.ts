@@ -34,6 +34,10 @@ export default defineConfig(() => {
       },
     },
     server: {
+      // Use PORT if provided, keep 3000 for AI Studio preview (DISABLE_HMR=true),
+      // and default to 5174 for local development to avoid port 3000 conflicts.
+      port: Number(process.env.PORT) || (process.env.DISABLE_HMR === 'true' ? 3000 : 5174),
+      strictPort: false,
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
